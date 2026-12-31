@@ -1,0 +1,154 @@
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 7403fb2..e073303 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -25,6 +25,7 @@ serde_json = "1"
+ serde = { version = "1", features = ["derive"] }
+ 
+ [dependencies]
++tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
+ once_cell = "1"
+ # The OS's preferred languages (macOS, Linux; Windows' fallback). Already
+ # pulled in by tauri-plugin-os.
+diff --git a/src-tauri/src/actions.rs b/src-tauri/src/actions.rs
+index 0564072..95061dd 100644
+--- a/src-tauri/src/actions.rs
++++ b/src-tauri/src/actions.rs
+@@ -577,7 +577,10 @@ impl ShortcutAction for TranscribeAction {
+             .as_ref()
+             .map(|m| m.supports_streaming)
+             .unwrap_or(false);
+-        let vad_policy = if !settings.vad_enabled {
++        // TinyASR does its own endpointing and needs the silences.
++        let tinyasr = crate::managers::transcription::tinyasr_live::enabled();
++        let model_supports_streaming = tinyasr || model_supports_streaming;
++        let vad_policy = if tinyasr || !settings.vad_enabled {
+             VadPolicy::Disabled
+         } else if model_supports_streaming {
+             VadPolicy::Streaming
+diff --git a/src-tauri/src/managers/transcription.rs b/src-tauri/src/managers/transcription.rs
+index 3dbb008..46f1d72 100644
+--- a/src-tauri/src/managers/transcription.rs
++++ b/src-tauri/src/managers/transcription.rs
+@@ -37,6 +37,7 @@ use transcribe_cpp::{Backend, RunOptions, Task, Transcript};
+ 
+ mod chunked;
+ mod job;
++pub(crate) mod tinyasr_live;
+ mod live;
+ pub mod policy;
+ 
+@@ -852,6 +853,10 @@ impl TranscriptionManager {
+             stream_active: Arc::clone(&self.stream_active),
+         };
+ 
++        if tinyasr_live::enabled() {
++            return self.run_tinyasr(rx, &cancelled);
++        }
++
+         // Wait for any in-progress model load to finish (start_stream races the
+         // background load kicked off when recording starts).
+         {
+diff --git a/src-tauri/src/managers/transcription/tinyasr_live.rs b/src-tauri/src/managers/transcription/tinyasr_live.rs
+new file mode 100644
+index 0000000..613a68d
+--- /dev/null
++++ b/src-tauri/src/managers/transcription/tinyasr_live.rs
+@@ -0,0 +1,97 @@
++//! Experimental TinyASR live engine, enabled by HANDY_TINYASR_DIR.
++use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, OnceLock};
++use tinyasr::{Event, Models, Options, Session, Word};
++use super::*;
++
++pub(crate) fn enabled() -> bool {
++    std::env::var_os("HANDY_TINYASR_DIR").is_some()
++}
++
++/// Loaded once. Model choice changes need an app restart.
++fn models() -> Result<&'static (Models, String), String> {
++    static M: OnceLock<Result<(Models, String), String>> = OnceLock::new();
++    M.get_or_init(|| {
++        let dir = std::path::PathBuf::from(std::env::var_os("HANDY_TINYASR_DIR").ok_or("no dir")?);
++        let lang = std::env::var("HANDY_TINYASR_LANG").unwrap_or_else(|_| "he".into());
++        let file = std::env::var("HANDY_TINYASR_MODEL").unwrap_or_else(|_| "he.tzf".into());
++        let m = Models::load_file(dir.join(file), dir.join("silero_vad.onnx"))?;
++        Ok((m, lang))
++    })
++    .as_ref()
++    .map_err(Clone::clone)
++}
++
++fn add(out: &mut String, words: &[Word]) {
++    for w in words {
++        if !out.is_empty() && !w.join && !w.text.starts_with('\n') && !out.ends_with('\n') {
++            out.push(' ');
++        }
++        out.push_str(&w.text);
++    }
++}
++
++#[derive(Default)]
++struct Text { done: String, open: String }
++
++impl Text {
++    fn apply(&mut self, events: Vec<Event>) {
++        for e in events {
++            match e {
++                Event::Commit(w) => { add(&mut self.done, &w); self.open.clear(); }
++                Event::Replace(w) => { self.done.clear(); self.open.clear(); add(&mut self.done, &w); }
++                Event::Partial { open, tail } => {
++                    self.open.clear();
++                    add(&mut self.open, &open);
++                    add(&mut self.open, &tail);
++                }
++                Event::Eou { .. } => {}
++            }
++        }
++    }
++    fn tentative(&self) -> String {
++        if self.done.is_empty() || self.open.is_empty() { self.open.clone() } else { format!(" {}", self.open) }
++    }
++}
++
++impl TranscriptionManager {
++    pub(super) fn run_tinyasr(&self, rx: mpsc::Receiver<StreamCmd>, cancelled: &AtomicBool) {
++        let started = models().and_then(|(m, lang)| {
++            Session::new(m, lang, Options::default()).map(|s| (s, lang.clone()))
++        });
++        let (mut session, lang) = match started {
++            Ok(v) => v,
++            Err(e) => {
++                log::error!("TinyASR failed to start: {e}");
++                self.router.clear();
++                drain_until_finalize(rx);
++                return;
++            }
++        };
++        self.stream_active.store(true, Ordering::Release);
++        let mut text = Text::default();
++        while let Ok(cmd) = rx.recv() {
++            match cmd {
++                StreamCmd::Feed(pcm) => {
++                    if cancelled.load(Ordering::Acquire) { continue; }
++                    self.touch_activity();
++                    text.apply(session.push(&pcm));
++                    emit_stream_text(&self.app_handle, &text.done, &text.tentative());
++                }
++                StreamCmd::Finalize { reply, .. } => {
++                    text.apply(session.finish());
++                    let full = format!("{}{}", text.done, text.tentative());
++                    let setup = RunSetup {
++                        run_options: RunOptions::default(),
++                        language: LanguageDecision { language: Some(lang.clone()), source: LanguageSource::Model },
++                        languages: vec![lang.clone()],
++                        applied_language_hint: Some(lang),
++                        output_was_translated: false,
++                    };
++                    let _ = reply.send(Ok(Some(RunOutcome { setup, text: full, model_detected_language: None })));
++                    return;
++                }
++                StreamCmd::Cancel => return,
++            }
++        }
++    }
++}
